@@ -1,0 +1,6 @@
+name = "pitchlens-backend"
+main = "src/index.js"
+compatibility_date = "2024-11-01"
+
+[vars]
+FOOTBALL_DATA_BASE_URL = "https://api.football-data.org/v4"
