@@ -2,5 +2,22 @@ name = "pitchlens-backend"
 main = "src/index.js"
 compatibility_date = "2024-11-01"
 
+# Variabel non-rahasia (boleh di-commit). API key TIDAK ditaruh di sini,
+# tetap disimpan sebagai Secret "FOOTBALL_DATA_API_KEY" lewat dashboard
+# Cloudflare (Workers & Pages > gg > Settings > Variables and Secrets).
 [vars]
 FOOTBALL_DATA_BASE_URL = "https://api.football-data.org/v4"
+
+# Workers AI (GRATIS, tanpa API key terpisah) -> dipakai oleh /api/analyze
+# sebagai narator Lapis 2.
+[ai]
+binding = "AI"
+
+# Cloudflare D1 (SQLite) -> SENGAJA DIKOMENTARI DULU supaya aman di-commit.
+# Hapus tanda "#" di 4 baris di bawah setelah database "pitchlens-db" dibuat
+# dan ganti database_id dengan ID asli dari dashboard Cloudflare.
+#
+# [[d1_databases]]
+# binding = "DB"
+# database_name = "pitchlens-db"
+# database_id = "ISI_DENGAN_DATABASE_ID_DARI_DASHBOARD"
