@@ -11,7 +11,7 @@
  *
  * Endpoint cadangan (Tahap 2/3 - struktur siap, TIDAK wajib dipakai sekarang):
  *   GET  /api/odds?matchKey=            -> baca snapshot D1, available:false jika belum ada data
- *   POST /api/analyze                   -> narator Workers AI (env.AI), fallback prompt teks jika AI belum aktif
+ *   POST /api/analyze                   -> narator Workers AI (env.AI), fallback prompt teks + error asli
  *   GET  /api/signals                   -> baca histori sinyal dari D1
  *   POST /api/signals                   -> simpan sinyal baru ke D1
  *
@@ -26,10 +26,6 @@
 
 // ---------------------------------------------------------------------------
 // MAPPING LIGA: slug frontend -> kode kompetisi Football-Data.org.
-// Disamakan dengan slug yang SUDAH dipakai frontend index.html (penting:
-// sebelumnya backend memakai "uefa_cl", frontend memakai "champions_league"
-// -> MISMATCH ini diperbaiki di sini).
-// Cek ulang cakupan tier gratis di https://www.football-data.org/coverage
 // ---------------------------------------------------------------------------
 const SUPPORTED_LEAGUES = {
   premier_league: { code: 'PL', label: 'Premier League' },
@@ -75,8 +71,6 @@ function jsonResponse(body, status = 200, extraHeaders = {}) {
 
 // ---------------------------------------------------------------------------
 // LAPIS CACHE: D1 kalau env.DB ter-bind, else Cache API bawaan Cloudflare.
-// Semua operasi dibungkus try/catch -> gagal = cache miss, TIDAK melempar
-// error ke pemanggil, supaya Worker tetap jalan walau tabel D1 belum dibuat.
 // ---------------------------------------------------------------------------
 async function cacheGet(env, key) {
   if (env.DB) {
@@ -90,7 +84,7 @@ async function cacheGet(env, key) {
       }
       return null;
     } catch (e) {
-      return null; // tabel belum ada / query gagal -> anggap cache miss
+      return null;
     }
   }
   try {
@@ -191,7 +185,6 @@ function buildMeta({ source, cached, fetchedAt, confidence }) {
   return { source, confidence, cached: !!cached, fetchedAt };
 }
 
-// Normalisasi 1 objek match mentah Football-Data.org -> bentuk ringkas untuk Match Picker
 function normalizeMatch(m) {
   return {
     id: m.id,
@@ -221,7 +214,7 @@ async function handleFixtures(request, env) {
     return jsonResponse({ error: 'MISSING_PARAM', message: 'Parameter "date" (YYYY-MM-DD) wajib diisi.' }, 400);
   }
 
-  const ttl = isTodayUTC(date) ? 90 : 900; // 90s untuk hari ini, 15 menit untuk tanggal lain
+  const ttl = isTodayUTC(date) ? 90 : 900;
 
   if (leagueKey && KNOWN_UNSUPPORTED_LEAGUES[leagueKey]) {
     return jsonResponse({
@@ -250,7 +243,6 @@ async function handleFixtures(request, env) {
     });
   }
 
-  // Tanpa filter liga -> loop semua liga yang didukung (hati-hati kuota; tiap liga dicache terpisah)
   const allResults = await Promise.all(
     Object.entries(SUPPORTED_LEAGUES).map(async ([key, league]) => {
       const cacheKey = `fixtures:${league.code}:${date}`;
@@ -301,7 +293,7 @@ async function handleStandings(request, env) {
   }
 
   const cacheKey = `standings:${league.code}`;
-  const result = await cachedFootballDataGet(env, `/competitions/${league.code}/standings`, cacheKey, 1800); // 30 menit
+  const result = await cachedFootballDataGet(env, `/competitions/${league.code}/standings`, cacheKey, 1800);
   if (!result.ok) return jsonResponse(result, result.status || 500);
 
   const table = result.body.standings?.find((s) => s.type === 'TOTAL')?.table || [];
@@ -312,7 +304,7 @@ async function handleStandings(request, env) {
     standings: table.map((row) => ({
       position: row.position,
       team: row.team?.name,
-      teamId: row.team?.id ?? null, // BARU: ditambahkan, field "team" lama tetap dipertahankan
+      teamId: row.team?.id ?? null,
       crest: row.team?.crest,
       playedGames: row.playedGames,
       won: row.won,
@@ -322,7 +314,7 @@ async function handleStandings(request, env) {
       goalsFor: row.goalsFor,
       goalsAgainst: row.goalsAgainst,
       goalDifference: row.goalDifference,
-      form: row.form, // CATATAN: selalu null di tier gratis saat ini, jangan diandalkan
+      form: row.form,
     })),
     meta: buildMeta({ source: 'FOOTBALL_DATA_ORG', confidence: 'FEED', cached: result.cached, fetchedAt: new Date().toISOString() }),
   });
@@ -336,6 +328,7 @@ function factorial(n) {
   for (let i = 2; i <= n; i++) r *= i;
   return r;
 }
+
 function poissonPMF(k, lambda) {
   return (Math.pow(lambda, k) * Math.exp(-lambda)) / factorial(k);
 }
@@ -366,7 +359,6 @@ function fairOddsFromProb(p) {
   return Math.round((1 / p) * 100) / 100;
 }
 
-// Probabilitas home/draw/away/O-U/BTTS dari matriks Poisson 0..6
 function deriveMarketProbs(matrix) {
   const maxG = matrix.length - 1;
   let pH = 0, pD = 0, pA = 0, pO15 = 0, pO25 = 0, pO35 = 0, pBTTS = 0;
@@ -394,9 +386,6 @@ function deriveMarketProbs(matrix) {
   };
 }
 
-// Asian Handicap garis bulat/setengah (push ditangani otomatis karena (i-j)+line
-// hanya bisa persis 0 pada garis bulat). Mengembalikan probabilitas home/away
-// yang SUDAH dinormalisasi tanpa push (dipakai untuk fair odds).
 function calcAH(matrix, lineHome) {
   const maxG = matrix.length - 1;
   let winH = 0, push = 0, winA = 0;
@@ -418,9 +407,6 @@ function calcAH(matrix, lineHome) {
   };
 }
 
-// Garis quarter (.25/.75) didekati sebagai rata-rata fair odds dua garis
-// tetangga (pendekatan standar yang umum dipakai, BUKAN dekomposisi unit
-// stake yang presisi penuh - didokumentasikan apa adanya untuk tool pribadi).
 function buildAsianHandicapOdds(matrix) {
   const l05 = calcAH(matrix, -0.5);
   const l10 = calcAH(matrix, -1.0);
@@ -448,9 +434,6 @@ function resultLetter(gf, ga) {
   return 'L';
 }
 
-// Agregasi daftar match FINISHED jadi {played,w,d,l,gf,ga,ppg} dari sudut
-// pandang teamId. Dipakai untuk overall & untuk split venue (karena
-// upstream sudah difilter venue=HOME/AWAY sebelum dipanggil fungsi ini).
 function aggregateMatches(matches, teamId) {
   let w = 0, d = 0, l = 0, gf = 0, ga = 0, played = 0;
   for (const m of matches) {
@@ -556,7 +539,6 @@ function computeH2HSummary(h2hMatches, homeId, awayId) {
     const ft = m.score?.fullTime;
     if (ft?.home == null || ft?.away == null) continue;
     const hId = m.homeTeam?.id, aId = m.awayTeam?.id;
-    // Gol milik tim yang akan menjadi "home" di laga mendatang vs tim "away"
     const goalsForUpcomingHome = hId === homeId ? ft.home : aId === homeId ? ft.away : null;
     const goalsForUpcomingAway = hId === awayId ? ft.home : aId === awayId ? ft.away : null;
     if (goalsForUpcomingHome == null || goalsForUpcomingAway == null) continue;
@@ -595,7 +577,6 @@ function computeH2HSummary(h2hMatches, homeId, awayId) {
 
 // ---------------------------------------------------------------------------
 // Handler: GET /api/match-context?matchId=&homeId=&awayId=&league=
-// ON-DEMAND SAJA - jangan dipanggil saat render daftar jadwal.
 // ---------------------------------------------------------------------------
 async function handleMatchContext(request, env) {
   const url = new URL(request.url);
@@ -617,7 +598,6 @@ async function handleMatchContext(request, env) {
     return jsonResponse({ ...cached, source: 'cache' });
   }
 
-  // 5 panggilan upstream: overall + split per tim, plus H2H.
   const [homeOverallRes, homeSplitRes, awayOverallRes, awaySplitRes, h2hRes] = await Promise.all([
     footballDataGet(env, `/teams/${homeId}/matches?status=FINISHED&limit=10`),
     footballDataGet(env, `/teams/${homeId}/matches?status=FINISHED&limit=10&venue=HOME`),
@@ -626,14 +606,12 @@ async function handleMatchContext(request, env) {
     footballDataGet(env, `/matches/${matchId}/head2head?limit=10`),
   ]);
 
-  // Data overall home/away WAJIB ada untuk bisa menghitung model; kalau gagal, jangan mengarang.
   if (!homeOverallRes.ok) return jsonResponse(homeOverallRes, homeOverallRes.status || 502);
   if (!awayOverallRes.ok) return jsonResponse(awayOverallRes, awayOverallRes.status || 502);
 
   const homeOverallMatches = sortMatchesDesc(homeOverallRes.body.matches || []);
   const awayOverallMatches = sortMatchesDesc(awayOverallRes.body.matches || []);
 
-  // Split venue bersifat "nice to have" - kalau gagal, degradasi anggun ke overall saja.
   const homeSplitMatches = homeSplitRes.ok ? (homeSplitRes.body.matches || []) : [];
   const awaySplitMatches = awaySplitRes.ok ? (awaySplitRes.body.matches || []) : [];
 
@@ -648,13 +626,11 @@ async function handleMatchContext(request, env) {
   const homeName = getTeamName(homeOverallMatches, homeIdNum);
   const awayName = getTeamName(awayOverallMatches, awayIdNum);
 
-  // H2H - graceful fallback kalau 403/404/kosong
   let h2h = { available: false, summary: null, matches: [] };
   if (h2hRes.ok) {
     h2h = computeH2HSummary(h2hRes.body.matches || [], homeIdNum, awayIdNum);
   }
 
-  // --- Model Poisson ---
   const recent5 = (agg0, matches, teamId) => {
     const finished = matches.filter((m) => m.status === 'FINISHED' && m.score?.fullTime?.home != null).slice(0, 5);
     return aggregateMatches(finished, teamId);
@@ -740,15 +716,14 @@ async function handleMatchContext(request, env) {
     oddsNote: 'Tahap 2: bandingkan manual fairOdds vs odds bandar sebelum API odds diaktifkan. Gunakan input odds cepat di frontend untuk hitung EV instan.',
   };
 
-  await cacheSet(env, cacheKey, response, 1800); // 30 menit
+  await cacheSet(env, cacheKey, response, 1800);
   return jsonResponse(response);
 }
 
 // =============================================================================
-// ENDPOINT CADANGAN TAHAP 2/3 (struktur siap, belum wajib aktif)
+// ENDPOINT CADANGAN TAHAP 2/3
 // =============================================================================
 
-// GET /api/odds?matchKey=... -> baca snapshot D1 (opening vs current per market/selection)
 async function handleOddsGet(request, env) {
   const url = new URL(request.url);
   const matchKey = url.searchParams.get('matchKey');
@@ -791,10 +766,10 @@ async function handleOddsGet(request, env) {
 
 function buildFallbackPrompt(body) {
   const d = body?.home?.name && body?.away?.name ? `${body.home.name} vs ${body.away.name}` : 'laga ini';
-  return `Analisa singkat ${d} dalam Bahasa Indonesia (4 poin: Gambaran Taktis, Risiko/Red Flag, Pasar Paling Masuk Akal, Skenario Kejutan) berdasarkan data JSON berikut. Jangan mengarang fakta di luar data ini:\n\n${JSON.stringify(body, null, 2)}`;
+  return `Analisa singkat ${d} dalam Bahasa Indonesia (4 poin: Gambaran Taktis, Risiko/Red Flag, Pasar Paling Masuk Akal, Skenario Kejutan) berdasarkan data JSON berikut. Jangan mengarang fakta di luar data ini:\n\n${JSON.stringify(body)}`;
 }
 
-// POST /api/analyze -> narator Workers AI (gratis via env.AI), fallback prompt teks
+// POST /api/analyze -> narator Workers AI (gratis via env.AI), fallback + error asli
 async function handleAnalyze(request, env) {
   let body;
   try {
@@ -818,20 +793,31 @@ async function handleAnalyze(request, env) {
         { role: 'system', content: 'Kamu analis sepak bola yang jujur dan hati-hati, tidak pernah mengarang fakta di luar data yang diberikan, dan selalu menyebut ini estimasi statistik bukan jaminan hasil.' },
         { role: 'user', content: prompt },
       ],
+      max_tokens: 700,
     });
-    const text = aiResult?.response || aiResult?.result?.response;
-    if (!text) throw new Error('Empty AI response');
+    const raw =
+      aiResult?.response ??
+      aiResult?.result?.response ??
+      aiResult?.choices?.[0]?.message?.content;
+    const text = typeof raw === 'string' ? raw.trim() : '';
+    if (!text) {
+      let preview = '';
+      try { preview = JSON.stringify(aiResult).slice(0, 200); } catch (err) {}
+      throw new Error(`Empty/unexpected AI response: ${preview}`);
+    }
     return jsonResponse({ available: true, narrative: text, source: 'workers-ai' });
   } catch (e) {
+    const errMsg = e?.message || String(e);
+    console.error('Workers AI error:', errMsg);
     return jsonResponse({
       available: false,
-      message: 'Panggilan Workers AI gagal/limit. Pakai tombol Salin Prompt di frontend sebagai cadangan.',
+      errorDetail: errMsg,
+      message: `Workers AI error: ${errMsg}. (Pakai Salin Prompt sebagai cadangan.)`,
       fallbackPrompt: prompt,
     });
   }
 }
 
-// GET /api/signals -> histori sinyal dari D1
 async function handleSignalsGet(request, env) {
   if (!env.DB) {
     return jsonResponse({ available: false, signals: [], message: 'D1 belum di-bind.' });
@@ -846,7 +832,6 @@ async function handleSignalsGet(request, env) {
   }
 }
 
-// POST /api/signals -> simpan sinyal baru ke D1
 async function handleSignalsPost(request, env) {
   if (!env.DB) {
     return jsonResponse({ error: 'DB_NOT_BOUND', message: 'D1 belum di-bind, tidak bisa menyimpan sinyal.' }, 503);
