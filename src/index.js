@@ -11,7 +11,7 @@
  *
  * Endpoint cadangan (Tahap 2/3 - struktur siap, TIDAK wajib dipakai sekarang):
  *   GET  /api/odds?matchKey=            -> baca snapshot D1, available:false jika belum ada data
- *   POST /api/analyze                   -> narator Workers AI (env.AI), fallback prompt teks + error asli
+ *   POST /api/analyze                   -> narator Workers AI (env.AI) + fallback model otomatis + error asli
  *   GET  /api/signals                   -> baca histori sinyal dari D1
  *   POST /api/signals                   -> simpan sinyal baru ke D1
  *
@@ -57,6 +57,13 @@ const CORS_HEADERS = {
 };
 
 const HOME_ADV = 1.10; // faktor keunggulan kandang, dipakai model match-context
+
+// Urutan model Workers AI: utama -> fallback otomatis kalau model utama gagal/kosong.
+// Kalau nanti mau lebih hemat kuota harian, tinggal tukar urutan glm-4.7-flash ke atas.
+const AI_MODELS = [
+  { id: '@cf/aisingapore/gemma-sea-lion-v4-27b-it', max_tokens: 700 },
+  { id: '@cf/zai-org/glm-4.7-flash', max_tokens: 1500 },
+];
 
 function jsonResponse(body, status = 200, extraHeaders = {}) {
   return new Response(JSON.stringify(body, null, 2), {
@@ -769,7 +776,7 @@ function buildFallbackPrompt(body) {
   return `Analisa singkat ${d} dalam Bahasa Indonesia (4 poin: Gambaran Taktis, Risiko/Red Flag, Pasar Paling Masuk Akal, Skenario Kejutan) berdasarkan data JSON berikut. Jangan mengarang fakta di luar data ini:\n\n${JSON.stringify(body)}`;
 }
 
-// POST /api/analyze -> narator Workers AI (gratis via env.AI), fallback + error asli
+// POST /api/analyze -> narator Workers AI (utama + fallback model otomatis + error asli)
 async function handleAnalyze(request, env) {
   let body;
   try {
@@ -787,35 +794,43 @@ async function handleAnalyze(request, env) {
   }
 
   const prompt = buildFallbackPrompt(body);
-  try {
-    const aiResult = await env.AI.run('@cf/meta/llama-3.1-8b-instruct', {
-      messages: [
-        { role: 'system', content: 'Kamu analis sepak bola yang jujur dan hati-hati, tidak pernah mengarang fakta di luar data yang diberikan, dan selalu menyebut ini estimasi statistik bukan jaminan hasil.' },
-        { role: 'user', content: prompt },
-      ],
-      max_tokens: 700,
-    });
-    const raw =
-      aiResult?.response ??
-      aiResult?.result?.response ??
-      aiResult?.choices?.[0]?.message?.content;
-    const text = typeof raw === 'string' ? raw.trim() : '';
-    if (!text) {
-      let preview = '';
-      try { preview = JSON.stringify(aiResult).slice(0, 200); } catch (err) {}
-      throw new Error(`Empty/unexpected AI response: ${preview}`);
+  const errors = [];
+
+  for (const model of AI_MODELS) {
+    try {
+      const aiResult = await env.AI.run(model.id, {
+        messages: [
+          { role: 'system', content: 'Kamu analis sepak bola yang jujur dan hati-hati, tidak pernah mengarang fakta di luar data yang diberikan, dan selalu menyebut ini estimasi statistik bukan jaminan hasil.' },
+          { role: 'user', content: prompt },
+        ],
+        max_tokens: model.max_tokens,
+      });
+      const candidates = [
+        aiResult?.response,
+        aiResult?.result?.response,
+        aiResult?.choices?.[0]?.message?.content,
+      ];
+      const text = candidates.find((v) => typeof v === 'string' && v.trim().length > 0)?.trim() || '';
+      if (!text) {
+        let preview = '';
+        try { preview = JSON.stringify(aiResult).slice(0, 200); } catch (err) {}
+        throw new Error(`Empty/unexpected AI response: ${preview}`);
+      }
+      return jsonResponse({ available: true, narrative: text, source: 'workers-ai', model: model.id });
+    } catch (e) {
+      const errMsg = e?.message || String(e);
+      console.error(`Workers AI error (${model.id}):`, errMsg);
+      errors.push(`${model.id}: ${errMsg}`);
     }
-    return jsonResponse({ available: true, narrative: text, source: 'workers-ai' });
-  } catch (e) {
-    const errMsg = e?.message || String(e);
-    console.error('Workers AI error:', errMsg);
-    return jsonResponse({
-      available: false,
-      errorDetail: errMsg,
-      message: `Workers AI error: ${errMsg}. (Pakai Salin Prompt sebagai cadangan.)`,
-      fallbackPrompt: prompt,
-    });
   }
+
+  const combinedErr = errors.join(' | ');
+  return jsonResponse({
+    available: false,
+    errorDetail: combinedErr,
+    message: `Workers AI error: ${combinedErr}. (Pakai Salin Prompt sebagai cadangan.)`,
+    fallbackPrompt: prompt,
+  });
 }
 
 async function handleSignalsGet(request, env) {
